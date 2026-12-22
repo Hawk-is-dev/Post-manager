@@ -1,6 +1,7 @@
-import json
+import asyncio
 import logging
 import os
+from pymongo import MongoClient
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, Update
 from telegram.ext import (
     Application,
@@ -20,40 +21,65 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 TOKEN = os.environ["BOT_TOKEN"].strip()
-ADMIN_IDS = {
-    int(x.strip())
-    for x in os.environ.get("ADMIN_IDS", "").split(",")
-    if x.strip().lstrip("-").isdigit()
-}
+MONGO_URI = os.environ["MONGO_URI"].strip()
+MONGO_DB = os.environ.get("MONGO_DB", "channel_poster_bot").strip()
 WEBHOOK_URL = os.environ["WEBHOOK_URL"].strip().rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
-DB_FILE = os.environ.get("DB_FILE", "channels.json")
 
-if not ADMIN_IDS:
-    logger.warning("ADMIN_IDS is empty! Admin commands will not match anyone.")
+mongo_client = MongoClient(MONGO_URI)
+db = mongo_client[MONGO_DB]
+user_channels_col = db["user_channels"]
+user_channels_col.create_index([("user_id", 1), ("chat_id", 1)], unique=True)
 
-ADMIN = filters.User(user_id=list(ADMIN_IDS))
 PHOTO, CAPTION, BUTTONS = range(3)
 
 
-# ---------- channel storage ----------
-def load_channels() -> dict:
-    if os.path.exists(DB_FILE):
-        with open(DB_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+# ---------- MongoDB helpers ----------
+def _upsert_channel(user_id: int, chat_id: int, title: str) -> None:
+    user_channels_col.update_one(
+        {"user_id": user_id, "chat_id": chat_id},
+        {"$set": {"title": title}},
+        upsert=True,
+    )
 
 
-def save_channels(data: dict) -> None:
-    parent = os.path.dirname(DB_FILE)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_file = f"{DB_FILE}.tmp"
-    with open(tmp_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_file, DB_FILE)
+def _remove_channel(user_id: int, chat_id: int) -> None:
+    user_channels_col.delete_one({"user_id": user_id, "chat_id": chat_id})
 
 
+def _remove_channel_all_users(chat_id: int) -> None:
+    user_channels_col.delete_many({"chat_id": chat_id})
+
+
+def _get_user_channels(user_id: int) -> list[dict]:
+    return list(user_channels_col.find({"user_id": user_id}))
+
+
+async def save_user_channel(user_id: int, chat_id: int, title: str) -> None:
+    await asyncio.to_thread(_upsert_channel, user_id, chat_id, title)
+
+
+async def remove_user_channel(user_id: int, chat_id: int) -> None:
+    await asyncio.to_thread(_remove_channel, user_id, chat_id)
+
+
+async def remove_channel_everywhere(chat_id: int) -> None:
+    await asyncio.to_thread(_remove_channel_all_users, chat_id)
+
+
+async def get_user_channels(user_id: int) -> list[dict]:
+    return await asyncio.to_thread(_get_user_channels, user_id)
+
+
+async def is_channel_admin(bot, chat_id: int, user_id: int) -> bool:
+    try:
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+        return member.status in ("administrator", "creator")
+    except Exception:
+        return False
+
+
+# ---------- channel tracking ----------
 async def track_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Fires when the bot is added to or removed from a channel."""
     change = update.my_chat_member
@@ -63,14 +89,14 @@ async def track_channel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if chat.type != "channel":
         return
 
-    channels = load_channels()
+    actor_id = change.from_user.id if change.from_user else None
     new_status = change.new_chat_member.status
+
     if new_status in ("administrator", "creator"):
-        channels[str(chat.id)] = chat.title
-        save_channels(channels)
+        if actor_id is not None:
+            await save_user_channel(actor_id, chat.id, chat.title or str(chat.id))
     elif new_status in ("left", "kicked"):
-        channels.pop(str(chat.id), None)
-        save_channels(channels)
+        await remove_channel_everywhere(chat.id)
 
 
 # ---------- helpers ----------
@@ -126,7 +152,17 @@ async def send_post(bot, chat_id: int, post: dict) -> None:
         )
 
 
-# ---------- /addchannel ----------
+# ---------- commands ----------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Welcome! Commands:\n"
+        "/addchannel - Add the bot to your channel\n"
+        "/mychannels - View your saved channels\n"
+        "/newpost - Create and publish a post\n"
+        "/cancel - Cancel current draft"
+    )
+
+
 async def addchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     username = context.bot.username
     link = f"https://t.me/{username}?startchannel&admin=post_messages"
@@ -134,9 +170,24 @@ async def addchannel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         [[InlineKeyboardButton("➕ Add to Channel", url=link)]]
     )
     await update.message.reply_text(
-        "Tap the button below, select a channel, and promote the bot to admin.",
+        "Tap the button below, select your channel, and promote the bot to admin.",
         reply_markup=kb,
     )
+
+
+async def mychannels(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    channels = await get_user_channels(user_id)
+    if not channels:
+        await update.message.reply_text(
+            "No channels linked to your account yet. Use /addchannel first."
+        )
+        return
+
+    lines = ["Your channels:"]
+    for ch in channels:
+        lines.append(f"• {ch['title']} (`{ch['chat_id']}`)")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 # ---------- /newpost flow ----------
@@ -228,25 +279,22 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 async def post_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
-    if query.from_user.id not in ADMIN_IDS:
-        await query.answer("Admins only.", show_alert=True)
-        return
 
     if "post" not in context.user_data:
         await query.edit_message_text("Post data not found. Create one with /newpost.")
         return
 
-    channels = load_channels()
+    channels = await get_user_channels(query.from_user.id)
     if not channels:
         await query.edit_message_text(
-            "No channels saved yet. Run /addchannel first."
+            "No channels linked to your account. Run /addchannel first."
         )
         return
 
     kb = InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton(title, callback_data=f"send:{cid}")]
-            for cid, title in channels.items()
+            [InlineKeyboardButton(ch["title"], callback_data=f"send:{ch['chat_id']}")]
+            for ch in channels
         ]
     )
     await query.edit_message_text("Which channel should I publish to?", reply_markup=kb)
@@ -255,9 +303,6 @@ async def post_go(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def send_to(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
-    if query.from_user.id not in ADMIN_IDS:
-        await query.answer("Admins only.", show_alert=True)
-        return
 
     post = context.user_data.get("post")
     if not post:
@@ -265,6 +310,15 @@ async def send_to(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     chat_id = int(query.data.split(":", 1)[1])
+    user_id = query.from_user.id
+
+    if not await is_channel_admin(context.bot, chat_id, user_id):
+        await remove_user_channel(user_id, chat_id)
+        await query.edit_message_text(
+            "You are no longer an admin of this channel. Removed from your list."
+        )
+        return
+
     try:
         await send_post(context.bot, chat_id, post)
         await query.edit_message_text("Published ✅")
@@ -277,10 +331,6 @@ async def send_to(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def cancel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
-    if query.from_user.id not in ADMIN_IDS:
-        await query.answer("Admins only.", show_alert=True)
-        return
-
     context.user_data.pop("post", None)
     await query.edit_message_text("Cancelled.")
 
@@ -290,24 +340,26 @@ def main() -> None:
     app = Application.builder().token(TOKEN).build()
 
     conv = ConversationHandler(
-        entry_points=[CommandHandler("newpost", newpost, filters=ADMIN)],
+        entry_points=[CommandHandler("newpost", newpost)],
         states={
             PHOTO: [
-                MessageHandler(filters.PHOTO & ADMIN, got_photo),
+                MessageHandler(filters.PHOTO, got_photo),
                 CallbackQueryHandler(skip_photo, pattern="^skip$"),
             ],
             CAPTION: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & ADMIN, got_caption)
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_caption)
             ],
             BUTTONS: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND & ADMIN, got_buttons)
+                MessageHandler(filters.TEXT & ~filters.COMMAND, got_buttons)
             ],
         },
-        fallbacks=[CommandHandler("cancel", cancel, filters=ADMIN)],
+        fallbacks=[CommandHandler("cancel", cancel)],
     )
 
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("addchannel", addchannel))
+    app.add_handler(CommandHandler("mychannels", mychannels))
     app.add_handler(conv)
-    app.add_handler(CommandHandler("addchannel", addchannel, filters=ADMIN))
     app.add_handler(ChatMemberHandler(track_channel, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CallbackQueryHandler(post_go, pattern="^post_go$"))
     app.add_handler(CallbackQueryHandler(send_to, pattern=r"^send:-?\d+$"))
