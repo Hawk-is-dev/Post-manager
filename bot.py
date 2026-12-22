@@ -14,6 +14,8 @@ from telegram.ext import (
     filters,
 )
 
+from userbot_publisher import publish_via_userbot
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -209,73 +211,19 @@ def _build_post_payload(bot, post: dict, strip_emoji: bool = False) -> dict:
 
 async def send_post(bot, chat_id: int, post: dict):
     payload = _build_post_payload(bot, post, strip_emoji=False)
-    logger.info(
-        "SEND_POST payload chat_id=%s entities=%s btn_emojis=%s markup=%s",
-        chat_id,
-        post.get("entities"),
-        [b.get("emoji_id") for b in post.get("buttons", [])],
-        payload["reply_markup"].to_dict() if payload["reply_markup"] else None,
-    )
-
-    try:
-        if payload["is_photo"]:
-            msg = await bot.send_photo(
-                chat_id=chat_id,
-                photo=payload["photo"],
-                caption=payload["caption"],
-                caption_entities=payload["caption_entities"],
-                reply_markup=payload["reply_markup"],
-            )
-        else:
-            msg = await bot.send_message(
-                chat_id=chat_id,
-                text=payload["text"],
-                entities=payload["entities"],
-                reply_markup=payload["reply_markup"],
-            )
-        logger.info(
-            "SEND_POST response chat_id=%s msg_id=%s caption_entities=%s entities=%s markup=%s",
-            chat_id,
-            msg.message_id,
-            [e.to_dict() for e in (msg.caption_entities or [])],
-            [e.to_dict() for e in (msg.entities or [])],
-            msg.reply_markup.to_dict() if msg.reply_markup else None,
+    if payload["is_photo"]:
+        return await bot.send_photo(
+            chat_id=chat_id,
+            photo=payload["photo"],
+            caption=payload["caption"],
+            caption_entities=payload["caption_entities"],
+            reply_markup=payload["reply_markup"],
         )
-        return msg
-    except Exception as e:
-        logger.error("SEND_POST failed chat_id=%s err=%s", chat_id, e)
-        if "icon_custom_emoji_id" in str(e).lower() and post.get("buttons"):
-            fallback_payload = _build_post_payload(bot, post, strip_emoji=True)
-            logger.warning(
-                "Retrying SEND_POST without icon_custom_emoji_id chat_id=%s", chat_id
-            )
-            if fallback_payload["is_photo"]:
-                return await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=fallback_payload["photo"],
-                    caption=fallback_payload["caption"],
-                    caption_entities=fallback_payload["caption_entities"],
-                    reply_markup=fallback_payload["reply_markup"],
-                )
-            return await bot.send_message(
-                chat_id=chat_id,
-                text=fallback_payload["text"],
-                entities=fallback_payload["entities"],
-                reply_markup=fallback_payload["reply_markup"],
-            )
-        raise
-
-
-async def publish_post(bot, chat_id: int, post: dict) -> None:
-    logger.info(
-        "PUBLISH_START chat_id=%s stored_entities=%s stored_btn_emojis=%s",
-        chat_id,
-        post.get("entities"),
-        [b.get("emoji_id") for b in post.get("buttons", [])],
-    )
-    msg = await send_post(bot, chat_id, post)
-    logger.info(
-        "PUBLISH_DONE chat_id=%s published_message_id=%s", chat_id, msg.message_id
+    return await bot.send_message(
+        chat_id=chat_id,
+        text=payload["text"],
+        entities=payload["entities"],
+        reply_markup=payload["reply_markup"],
     )
 
 
@@ -450,11 +398,18 @@ async def send_to(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     try:
-        await publish_post(context.bot, chat_id, post)
-        await query.edit_message_text("Published ✅")
+        msg_id = await publish_via_userbot(
+            bot=context.bot,
+            chat_id=chat_id,
+            text=post.get("text"),
+            entities=post.get("entities"),
+            photo_file_id=post.get("photo"),
+            buttons=post.get("buttons"),
+        )
+        await query.edit_message_text(f"Published ✅ (msg_id: {msg_id})")
         context.user_data.pop("post", None)
     except Exception as e:
-        logger.exception("Failed to send post to %s", chat_id)
+        logger.exception("Failed to send post via userbot to %s", chat_id)
         await query.edit_message_text(f"Failed to publish: {e}")
 
 
