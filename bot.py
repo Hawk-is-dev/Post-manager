@@ -168,90 +168,115 @@ def build_kb(buttons: list[dict], per_row: int = 2, strip_emoji: bool = False):
             url = btn["url"]
             emoji_id = None if strip_emoji else btn.get("emoji_id")
             if emoji_id:
-                try:
-                    row.append(
-                        InlineKeyboardButton(
-                            label,
-                            url=url,
-                            api_kwargs={"icon_custom_emoji_id": emoji_id},
-                        )
+                row.append(
+                    InlineKeyboardButton(
+                        label,
+                        url=url,
+                        api_kwargs={"icon_custom_emoji_id": emoji_id},
                     )
-                except Exception:
-                    row.append(InlineKeyboardButton(label, url=url))
+                )
             else:
                 row.append(InlineKeyboardButton(label, url=url))
         rows.append(row)
     return InlineKeyboardMarkup(rows)
 
 
-async def send_post(bot, chat_id: int, post: dict):
-    kb = build_kb(post.get("buttons", []), per_row=2)
+def _build_post_payload(bot, post: dict, strip_emoji: bool = False) -> dict:
     raw_entities = post.get("entities") or []
     entities = [MessageEntity.de_json(e, bot) for e in raw_entities] or None
     text = post.get("text") or None
+    kb = build_kb(post.get("buttons", []), per_row=2, strip_emoji=strip_emoji)
+
+    if post.get("photo"):
+        return {
+            "is_photo": True,
+            "photo": post["photo"],
+            "caption": text,
+            "caption_entities": entities,
+            "reply_markup": kb,
+        }
+
+    if not text:
+        raise ValueError("A post must contain either a photo or text.")
+
+    return {
+        "is_photo": False,
+        "text": text,
+        "entities": entities,
+        "reply_markup": kb,
+    }
+
+
+async def send_post(bot, chat_id: int, post: dict):
+    payload = _build_post_payload(bot, post, strip_emoji=False)
+    logger.info(
+        "SEND_POST payload chat_id=%s entities=%s btn_emojis=%s markup=%s",
+        chat_id,
+        post.get("entities"),
+        [b.get("emoji_id") for b in post.get("buttons", [])],
+        payload["reply_markup"].to_dict() if payload["reply_markup"] else None,
+    )
 
     try:
-        if post.get("photo"):
-            return await bot.send_photo(
+        if payload["is_photo"]:
+            msg = await bot.send_photo(
                 chat_id=chat_id,
-                photo=post["photo"],
-                caption=text,
-                caption_entities=entities,
-                reply_markup=kb,
+                photo=payload["photo"],
+                caption=payload["caption"],
+                caption_entities=payload["caption_entities"],
+                reply_markup=payload["reply_markup"],
             )
-        if not text:
-            raise ValueError("A post must contain either a photo or text.")
-        return await bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            entities=entities,
-            reply_markup=kb,
+        else:
+            msg = await bot.send_message(
+                chat_id=chat_id,
+                text=payload["text"],
+                entities=payload["entities"],
+                reply_markup=payload["reply_markup"],
+            )
+        logger.info(
+            "SEND_POST response chat_id=%s msg_id=%s caption_entities=%s entities=%s markup=%s",
+            chat_id,
+            msg.message_id,
+            [e.to_dict() for e in (msg.caption_entities or [])],
+            [e.to_dict() for e in (msg.entities or [])],
+            msg.reply_markup.to_dict() if msg.reply_markup else None,
         )
+        return msg
     except Exception as e:
+        logger.error("SEND_POST failed chat_id=%s err=%s", chat_id, e)
         if "icon_custom_emoji_id" in str(e).lower() and post.get("buttons"):
+            fallback_payload = _build_post_payload(bot, post, strip_emoji=True)
             logger.warning(
-                "Retrying without icon_custom_emoji_id due to Telegram error: %s", e
+                "Retrying SEND_POST without icon_custom_emoji_id chat_id=%s", chat_id
             )
-            fallback_kb = build_kb(post.get("buttons", []), per_row=2, strip_emoji=True)
-            if post.get("photo"):
+            if fallback_payload["is_photo"]:
                 return await bot.send_photo(
                     chat_id=chat_id,
-                    photo=post["photo"],
-                    caption=text,
-                    caption_entities=entities,
-                    reply_markup=fallback_kb,
+                    photo=fallback_payload["photo"],
+                    caption=fallback_payload["caption"],
+                    caption_entities=fallback_payload["caption_entities"],
+                    reply_markup=fallback_payload["reply_markup"],
                 )
             return await bot.send_message(
                 chat_id=chat_id,
-                text=text,
-                entities=entities,
-                reply_markup=fallback_kb,
+                text=fallback_payload["text"],
+                entities=fallback_payload["entities"],
+                reply_markup=fallback_payload["reply_markup"],
             )
         raise
 
 
 async def publish_post(bot, chat_id: int, post: dict) -> None:
-    kb = build_kb(post.get("buttons", []), per_row=2)
-    preview_chat_id = post.get("preview_chat_id")
-    preview_message_id = post.get("preview_message_id")
-
-    if preview_chat_id and preview_message_id:
-        try:
-            await bot.copy_message(
-                chat_id=chat_id,
-                from_chat_id=preview_chat_id,
-                message_id=preview_message_id,
-                reply_markup=kb,
-            )
-            return
-        except Exception as e:
-            logger.warning(
-                "copy_message failed for %s (%s), falling back to send_post",
-                chat_id,
-                e,
-            )
-
-    await send_post(bot, chat_id, post)
+    logger.info(
+        "PUBLISH_START chat_id=%s stored_entities=%s stored_btn_emojis=%s",
+        chat_id,
+        post.get("entities"),
+        [b.get("emoji_id") for b in post.get("buttons", [])],
+    )
+    msg = await send_post(bot, chat_id, post)
+    logger.info(
+        "PUBLISH_DONE chat_id=%s published_message_id=%s", chat_id, msg.message_id
+    )
 
 
 # ---------- commands ----------
@@ -299,8 +324,6 @@ async def newpost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         "text": "",
         "entities": [],
         "buttons": [],
-        "preview_chat_id": None,
-        "preview_message_id": None,
     }
     kb = InlineKeyboardMarkup(
         [[InlineKeyboardButton("⏭ Skip", callback_data="skip")]]
@@ -362,9 +385,7 @@ async def got_buttons(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
         return ConversationHandler.END
 
     await update.message.reply_text("👇 Preview:")
-    preview_msg = await send_post(context.bot, update.effective_chat.id, post)
-    post["preview_chat_id"] = preview_msg.chat_id
-    post["preview_message_id"] = preview_msg.message_id
+    await send_post(context.bot, update.effective_chat.id, post)
 
     kb = InlineKeyboardMarkup(
         [
