@@ -4,12 +4,10 @@ import os
 import tempfile
 from typing import Any
 
-from telethon import TelegramClient
+from telethon import Button, TelegramClient
 from telethon.errors import AuthKeyUnregisteredError, RPCError, SessionPasswordNeededError
 from telethon.sessions import StringSession
 from telethon.tl.types import (
-    KeyboardButtonRow,
-    KeyboardButtonUrl,
     MessageEntityBold,
     MessageEntityCode,
     MessageEntityCustomEmoji,
@@ -20,7 +18,6 @@ from telethon.tl.types import (
     MessageEntityTextUrl,
     MessageEntityUnderline,
     MessageEntityUrl,
-    ReplyInlineMarkup,
 )
 
 logger = logging.getLogger(__name__)
@@ -131,8 +128,8 @@ def convert_entities(raw_entities: list[dict[str, Any]] | None) -> tuple[list, i
     return converted, skipped
 
 
-def build_telethon_markup(buttons: list[dict[str, Any]] | None) -> ReplyInlineMarkup | None:
-    """Builds a 2-button-per-row Telethon ReplyInlineMarkup."""
+def build_telethon_buttons(buttons: list[dict[str, Any]] | None) -> list[list[Button]] | None:
+    """Builds a 2-button-per-row Telethon button matrix using Button.url."""
     if not buttons:
         logger.info("Buttons sent: 0")
         return None
@@ -140,23 +137,19 @@ def build_telethon_markup(buttons: list[dict[str, Any]] | None) -> ReplyInlineMa
     emoji_icons_present = [b.get("emoji_id") for b in buttons if b.get("emoji_id")]
     if emoji_icons_present:
         logger.warning(
-            "Telethon KeyboardButtonUrl does not support custom emoji icons in this setup; "
-            "falling back to plain label text for %d button(s): %s",
+            "Telethon Button.url does not support icon_custom_emoji_id in this setup; "
+            "using plain label text for %d button(s): %s",
             len(emoji_icons_present),
             emoji_icons_present,
         )
 
-    rows: list[KeyboardButtonRow] = []
+    rows: list[list[Button]] = []
     for i in range(0, len(buttons), 2):
         chunk = buttons[i : i + 2]
-        row_buttons = [
-            KeyboardButtonUrl(text=btn["label"], url=btn["url"])
-            for btn in chunk
-        ]
-        rows.append(KeyboardButtonRow(buttons=row_buttons))
+        rows.append([Button.url(btn["label"], btn["url"]) for btn in chunk])
 
     logger.info("Buttons sent: %d across %d row(s)", len(buttons), len(rows))
-    return ReplyInlineMarkup(rows=rows)
+    return rows
 
 
 async def _download_photo_to_temp(bot, photo_file_id: str) -> str:
@@ -182,7 +175,7 @@ async def publish_via_userbot(
     try:
         client = await _get_client()
         tl_entities, _ = convert_entities(entities)
-        markup = build_telethon_markup(buttons)
+        button_rows = build_telethon_buttons(buttons)
         caption_or_text = text or ""
 
         if photo_file_id:
@@ -192,7 +185,7 @@ async def publish_via_userbot(
                 file=temp_path,
                 caption=caption_or_text,
                 formatting_entities=tl_entities or None,
-                buttons=markup,
+                buttons=button_rows,
             )
         else:
             if not caption_or_text:
@@ -201,7 +194,7 @@ async def publish_via_userbot(
                 entity=chat_id,
                 message=caption_or_text,
                 formatting_entities=tl_entities or None,
-                buttons=markup,
+                buttons=button_rows,
             )
 
         msg_id = getattr(sent, "id", None)
